@@ -190,4 +190,197 @@ describe('vim._eride', function()
     exec_lua([[return require('vim._eride').write_session()]])
     eq('buffers,terminal', exec_lua([[return vim.go.sessionoptions]]))
   end)
+
+  --- Write `name` under the per-test state dir with 60 numbered lines.
+  --- @param name string
+  --- @return string
+  local function big_file(name)
+    local path = vim.fs.joinpath(state, name .. '.lua')
+    local lines = {}
+    for i = 1, 60 do
+      lines[i] = ('-- %s line %d'):format(name, i)
+    end
+    local fd = io.open(path, 'w')
+    fd:write(table.concat(lines, '\n') .. '\n')
+    fd:close()
+    return path
+  end
+
+  it('restores cursor, topline, marks, and alternate across a round trip', function()
+    clear({ env = eride_env() })
+    exec_lua([[return require('vim._eride').setup()]])
+    local f1, f2, f3, f4 = big_file('one'), big_file('two'), big_file('three'), big_file('four')
+    -- Two windows: f1 left (cursor 12,5 / topline 8), f2 right (20,8 / 15).
+    -- f3 and f4 stay hidden, positioned via the |'"| mark (as a real visit
+    -- would leave them), plus named marks.
+    local path = exec_lua(function(paths)
+      local api = vim.api
+      vim.cmd.edit(paths[1])
+      local w1 = api.nvim_get_current_win()
+      vim.cmd.vsplit(paths[2])
+      local w2 = api.nvim_get_current_win()
+      -- f3 and f4 exist as listed buffers without windows (like buffers
+      -- reached through a jump earlier in the session). Passing through f4
+      -- makes it the alternate buffer; the window then goes back to f2.
+      local b3 = vim.fn.bufadd(paths[3])
+      vim.bo[b3].buflisted = true
+      local b4 = vim.fn.bufadd(paths[4])
+      vim.bo[b4].buflisted = true
+      vim.cmd('silent! buffer ' .. b4)
+      vim.cmd('silent! buffer ' .. vim.fn.bufnr(paths[2]))
+      -- Positioning last: buffers are final now. Exact views in both
+      -- windows; f1 cursor 12,5 / topline 8, f2 cursor 20,8 / topline 15.
+      for _, spec in ipairs({
+        { win = w1, topline = 8, cursor = { 12, 5 } },
+        { win = w2, topline = 15, cursor = { 20, 8 } },
+      }) do
+        api.nvim_win_set_cursor(spec.win, { spec.topline, 0 })
+        api.nvim_win_call(spec.win, function()
+          vim.cmd.normal({ args = { 'zt' }, bang = true })
+        end)
+        api.nvim_win_set_cursor(spec.win, spec.cursor)
+      end
+      -- The |'"| mark is "cursor when the buffer was last left": setting it
+      -- now stands in for having visited f3/f4 and positioned them.
+      api.nvim_buf_set_mark(b3, '"', 25, 6, {})
+      api.nvim_buf_set_mark(b3, 'c', 9, 1, {})
+      api.nvim_buf_set_mark(b4, '"', 3, 2, {})
+      api.nvim_buf_set_mark(b4, 'd', 30, 7, {})
+      api.nvim_buf_set_mark(vim.fn.bufnr(paths[1]), 'a', 5, 2, {})
+      return require('vim._eride').write_session()
+    end, { f1, f2, f3, f4 })
+
+    -- Restore from the snapshot as written. (The writer instance rewrites
+    -- the file once more on exit, with whatever state the exit path leaves;
+    -- this test is about the fidelity block itself.)
+    local restore_path = path .. '-snapshot'
+    do
+      local src = io.open(path, 'r')
+      local dst = io.open(restore_path, 'w')
+      dst:write(src:read('*a'))
+      dst:close()
+      src:close()
+    end
+
+    -- Restore in a fresh instance without the eride environment: the session
+    -- (and its fidelity block) must stand on its own.
+    clear({ args = { '-S', restore_path } })
+
+    -- All buffers listed, in creation order (what bufferline shows).
+    eq(
+      { f1, f2, f3, f4 },
+      exec_lua([[
+        return vim.tbl_map(function(b)
+          return vim.api.nvim_buf_get_name(b)
+        end, vim.tbl_filter(function(b)
+          return vim.bo[b].buflisted
+        end, vim.api.nvim_list_bufs()))
+      ]])
+    )
+    eq(f2, exec_lua([[return vim.api.nvim_buf_get_name(0)]])) -- window focused at write
+    eq(f4, exec_lua([[return vim.fn.bufname('#')]]))
+
+    -- Displayed buffers: exact view (line, column, and topline), not just
+    -- the cursor line that :mksession restores.
+    local function view_of(fname)
+      return exec_lua([[
+        local fname = ...
+        for _, win in ipairs(vim.api.nvim_list_wins()) do
+          if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)) == fname then
+            local view
+            vim.api.nvim_win_call(win, function()
+              view = vim.fn.winsaveview()
+            end)
+            return { lnum = view.lnum, col = view.col, topline = view.topline }
+          end
+        end
+      ]], fname)
+    end
+    eq({ lnum = 12, col = 5, topline = 8 }, view_of(f1))
+    eq({ lnum = 20, col = 8, topline = 15 }, view_of(f2))
+
+    -- Marks survive, including on the displayed buffers.
+    eq({ 5, 2 }, exec_lua([[return vim.api.nvim_buf_get_mark(vim.fn.bufnr(...), 'a')]], f1))
+
+    -- Hidden buffers: entering them lands on the exact recorded cursor
+    -- (column included), and their marks and filetype are in place.
+    local entered = exec_lua([[
+      local out = {}
+      for _, fname in ipairs({ ... }) do
+        vim.cmd('silent! buffer ' .. vim.fn.bufnr(fname))
+        local b = vim.fn.bufnr(fname)
+        out[#out + 1] = {
+          fname = fname,
+          cursor = vim.api.nvim_win_get_cursor(0),
+          topline = vim.fn.getwininfo(vim.api.nvim_get_current_win())[1].topline,
+          mark_c = vim.api.nvim_buf_get_mark(b, 'c'),
+          mark_d = vim.api.nvim_buf_get_mark(b, 'd'),
+        }
+      end
+      return out
+    ]], f3, f4)
+    eq({ 25, 6 }, entered[1].cursor)
+    -- No recorded topline for hidden buffers: the window just keeps the
+    -- cursor visible.
+    eq({ 9, 1 }, entered[1].mark_c)
+    eq({ 3, 2 }, entered[2].cursor)
+    eq({ 30, 7 }, entered[2].mark_d)
+  end)
+
+  it('regenerates the fidelity block instead of stacking it', function()
+    clear({ env = eride_env() })
+    exec_lua([[return require('vim._eride').setup()]])
+    command('edit ' .. big_file('one'))
+    local path = exec_lua([[return require('vim._eride').write_session()]])
+    exec_lua([[return require('vim._eride').write_session()]])
+    local content = table.concat(vim.fn.readfile(path), '\n')
+    local _, count = content:gsub('" vim._eride: buffer fidelity state', '')
+    eq(1, count)
+    -- And the regenerated file still restores cleanly.
+    clear({ args = { '-S', path } })
+    eq(1, exec_lua([[return #vim.api.nvim_list_wins()]]))
+  end)
+
+  it('skips special buffers and tolerates deleted files on restore', function()
+    clear({ env = eride_env() })
+    exec_lua([[return require('vim._eride').setup()]])
+    local f1, f2 = big_file('one'), big_file('two')
+    -- An unlisted nofile buffer in its own window, like nvim-tree.
+    command('edit ' .. f1)
+    command('vsplit')
+    exec_lua([[
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.bo[b].buftype = 'nofile'
+      vim.api.nvim_buf_set_name(b, vim.fs.joinpath(..., 'tree-buffer'))
+      vim.api.nvim_win_set_buf(0, b)
+    ]], state)
+    command('wincmd p')
+    -- f2 is loaded but hidden, like a buffer only visited so far.
+    command('edit ' .. f2)
+    command('buffer ' .. exec_lua([[return vim.fn.bufnr(...)]] , f1))
+    local captured = exec_lua([[
+      return vim.tbl_map(function(e)
+        return e.name
+      end, require('vim._eride')._capture_state().buffers)
+    ]])
+    eq({ f1, f2 }, captured)
+    local path = exec_lua([[return require('vim._eride').write_session()]])
+    -- The file disappears between snapshot and restore (eride restarts are
+    -- not instantaneous): restoring must still succeed for everything else.
+    os.remove(f2)
+    clear({ args = { '-S', path } })
+    eq(1, exec_lua([[return #vim.api.nvim_list_wins()]]))
+    eq(f1, exec_lua([[return vim.api.nvim_buf_get_name(0)]]))
+    -- No junk: the special buffer is neither listed nor displayed.
+    eq(
+      { f1, f2 },
+      exec_lua([[
+        return vim.tbl_map(function(b)
+          return vim.api.nvim_buf_get_name(b)
+        end, vim.tbl_filter(function(b)
+          return vim.bo[b].buflisted
+        end, vim.api.nvim_list_bufs()))
+      ]])
+    )
+  end)
 end)

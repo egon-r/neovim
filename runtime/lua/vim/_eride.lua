@@ -31,6 +31,254 @@ local SSOP_ERIDE = 'buffers,curdir,folds,help,tabpages,winsize'
 local installed = false
 local pending_timer --- @type uv.uv_timer_t?
 
+--- Marker line written into the session file, so regeneration never stacks
+--- duplicate fidelity blocks: mksession! overwrites the file, and the append
+--- below adds exactly one block per write.
+local FIDELITY_BEGIN = '" vim._eride: buffer fidelity state (v1)'
+
+--- True when the window is a real split/frame window, not a floating or
+--- external one: only those participate in session layout.
+--- @param winid integer
+--- @return boolean
+local function is_layout_win(winid)
+  local cfg = api.nvim_win_get_config(winid)
+  return cfg.relative == '' and not cfg.external
+end
+
+--- The layout window currently showing `bufnr`, current tab first, else any.
+--- @param bufnr integer
+--- @return integer?
+local function window_for(bufnr)
+  local cur_tab = api.nvim_get_current_tabpage()
+  local tabs = { cur_tab }
+  for _, tab in ipairs(api.nvim_list_tabpages()) do
+    if tab ~= cur_tab then
+      tabs[#tabs + 1] = tab
+    end
+  end
+  for _, tab in ipairs(tabs) do
+    for _, win in ipairs(api.nvim_tabpage_list_wins(tab)) do
+      if is_layout_win(win) and api.nvim_win_get_buf(win) == bufnr then
+        return win
+      end
+    end
+  end
+  return nil
+end
+
+--- Collect the state that :mksession alone does not carry: the exact view
+--- (cursor line/column, topline, horizontal scroll) of every displayed file
+--- buffer, every buffer-local mark (including |'"| for hidden buffers), and
+--- the global alternate buffer. Tests read this via M._capture_state().
+--- @return table
+function M._capture_state()
+  local buffers = {}
+  for _, info in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+    -- Only normal file buffers: the session itself handles help windows, and
+    -- special buffers (nvim-tree, quickfix, ...) are deliberately skipped.
+    if info.name ~= '' and vim.bo[info.bufnr].buftype == '' then
+      local entry = { name = info.name, marks = {} }
+      local win = window_for(info.bufnr)
+      if win then
+        local view --- @type table
+        api.nvim_win_call(win, function()
+          view = vim.fn.winsaveview()
+        end)
+        entry.view = view
+      end
+      for _, mark in ipairs(vim.fn.getmarklist(info.bufnr)) do
+        -- pos is {bufnr, lnum, col, off}; skip marks outside any buffer.
+        -- "''" is the window's last-jump context, not a per-buffer mark: it
+        -- carries one shared value, so recording it would restore garbage.
+        if mark.pos[2] > 0 and mark.mark ~= "''" then
+          entry.marks[#entry.marks + 1] = { mark = mark.mark, pos = mark.pos }
+        end
+      end
+      if win and entry.view then
+        -- For a displayed buffer the stored |'"| is stale (it reflects when
+        -- the buffer was last hidden); the live view is the truth.
+        for _, m in ipairs(entry.marks) do
+          if m.mark == "'\"" then
+            m.pos = { info.bufnr, entry.view.lnum, (entry.view.col or 0) + 1, 0 }
+            break
+          end
+        end
+      end
+      buffers[#buffers + 1] = entry
+    end
+  end
+  local alt_nr = vim.fn.bufnr('#')
+  return {
+    version = 1,
+    buffers = buffers,
+    alternate = alt_nr > 0
+      and vim.bo[alt_nr].buftype == ''
+      and api.nvim_buf_get_name(alt_nr)
+      or '',
+  }
+end
+
+--- Serialize `state` as JSON that can be embedded in a Lua `[===[...]===[`
+--- long bracket: JSON cannot contain `]===[` outside a string (a `]` is only
+--- followed by `,`/`}`/`/`), and inside strings any `]===` is escaped.
+--- @param state table
+--- @return string
+local function fidelity_json(state)
+  local json = vim.json.encode(state)
+  return json:gsub('%]===', '\\u005d===')
+end
+
+--- Append the fidelity block to a freshly written session file. The block is
+--- plain Lua so any Nvim can source the session (it is a no-op outside this
+--- fork, where `vim._eride` does not exist).
+--- @param path string
+--- @param state table
+local function append_fidelity(path, state)
+  local block = table.concat({
+    FIDELITY_BEGIN,
+    "lua << EOLUAERIDE",
+    '-- Appended by vim._eride; restores exact cursor/topline/marks that',
+    '-- :mksession does not carry. Ignored where vim._eride is unavailable.',
+    "pcall(function()",
+    ("  require('vim._eride')._restore_state(vim.json.decode([===[%s]===]))"):format(
+      fidelity_json(state)
+    ),
+    "end)",
+    'EOLUAERIDE',
+  }, '\n')
+  local fd = vim.uv.fs_open(path, 'a', tonumber('600', 8))
+  if not fd then
+    return
+  end
+  vim.uv.fs_write(fd, '\n' .. block .. '\n')
+  vim.uv.fs_close(fd)
+end
+
+--- Clamp a recorded view to the loaded buffer before winrestview, which
+--- errors on out-of-range lines.
+--- @param view table
+--- @param line_count integer
+--- @return table
+local function clamp_view(view, line_count)
+  local v = vim.deepcopy(view)
+  v.lnum = math.min(math.max(v.lnum or 1, 1), line_count)
+  if v.topline then
+    v.topline = math.min(math.max(v.topline, 1), line_count)
+  end
+  return v
+end
+
+--- Restore one buffer's exact view in `win`.
+--- @param win integer
+--- @param view table
+local function apply_view(win, view)
+  if not api.nvim_win_is_valid(win) then
+    return
+  end
+  api.nvim_win_call(win, function()
+    pcall(vim.fn.winrestview, clamp_view(view, api.nvim_buf_line_count(0)))
+  end)
+end
+
+--- Set a recorded mark back. Works on unloaded buffers, so this runs eagerly
+--- for every recorded buffer. getmarklist() reports (1,0)-positions as
+--- {bufnr, lnum, 1-based col, off}, while nvim_buf_set_mark() takes
+--- (1,0)-indexed {line, 0-based col} (|api-indexing|).
+--- @param bufnr integer
+--- @param marks table[]
+local function apply_marks(bufnr, marks)
+  for _, m in ipairs(marks or {}) do
+    pcall(api.nvim_buf_set_mark, bufnr, m.mark:sub(2), m.pos[2], m.pos[3] - 1, {})
+  end
+end
+
+--- Restore the fidelity state recorded by _capture_state(). Called from the
+--- `lua <<` block appended to the session file, i.e. in the restored instance
+--- right after the session finished loading. Displayed buffers get their
+--- exact view immediately; the rest get a one-shot BufWinEnter handler so
+--- entering them later lands on the recorded position.
+--- @param state table?
+function M._restore_state(state)
+  if not state or state.version ~= 1 then
+    return
+  end
+  local by_name = {}
+  for _, b in ipairs(api.nvim_list_bufs()) do
+    local name = api.nvim_buf_get_name(b)
+    if name ~= '' then
+      by_name[name] = b
+    end
+  end
+  -- The alternate buffer is order-dependent in :mksession (a per-window
+  -- "balt"); make the global one exact. Switching to it and back leaves '#'
+  -- pointing at it; keepjumps/winsaveview keep this cheap and invisible.
+  -- This must run before the per-buffer handlers below are registered: the
+  -- pass-through display would otherwise consume a hidden buffer's one-shot
+  -- BufWinEnter handler.
+  local alt = state.alternate ~= '' and by_name[state.alternate] or nil
+  local cur = api.nvim_get_current_buf()
+  if alt and alt ~= cur then
+    pcall(function()
+      local view = vim.fn.winsaveview()
+      vim.cmd('silent! keepjumps buffer ' .. alt)
+      vim.cmd('keepjumps buffer ' .. cur)
+      vim.fn.winrestview(view)
+    end)
+  end
+  for _, entry in ipairs(state.buffers or {}) do
+    local bufnr = by_name[entry.name]
+    if bufnr then
+      local wins = {}
+      for _, win in ipairs(api.nvim_list_wins()) do
+        if is_layout_win(win) and api.nvim_win_get_buf(win) == bufnr then
+          wins[#wins + 1] = win
+        end
+      end
+      if #wins > 0 then
+        -- Displayed at load: the buffer is already loaded, apply everything
+        -- now so the session settles on the recorded view immediately.
+        apply_marks(bufnr, entry.marks)
+        if entry.view then
+          for _, win in ipairs(wins) do
+            apply_view(win, entry.view)
+          end
+        end
+      else
+        -- Hidden at load: keep it unloaded (only :badd created it), so the
+        -- restore stays as cheap as plain :mksession. Everything is applied
+        -- the first time it is displayed. Without a recorded view (hidden at
+        -- write time) the exact topline is unknowable; the |'"| mark still
+        -- gives the exact cursor line/column, which `badd +line` alone does
+        -- not carry.
+        local quote --- @type {pos: integer[]}|nil
+        for _, m in ipairs(entry.marks or {}) do
+          if m.mark == "'\"" then
+            quote = m
+            break
+          end
+        end
+        api.nvim_create_autocmd('BufWinEnter', {
+          buffer = bufnr,
+          once = true,
+          nested = true,
+          callback = function()
+            if api.nvim_win_get_buf(0) ~= bufnr then
+              return
+            end
+            apply_marks(bufnr, entry.marks)
+            if entry.view then
+              apply_view(0, entry.view)
+            elseif quote then
+              local lnum = math.min(quote.pos[2], api.nvim_buf_line_count(0))
+              pcall(api.nvim_win_set_cursor, 0, { lnum, math.max(quote.pos[3] - 1, 0) })
+            end
+          end,
+        })
+      end
+    end
+  end
+end
+
 --- Stable session file name for this pane: "$ERIDE_PANE" when it looks like
 --- an identifier, else a hash of the working directory.
 --- @return string
@@ -128,6 +376,9 @@ function M.write_session()
   if not pcall(vim.fn.mkdir, vim.fs.dirname(path), 'p') then
     return nil
   end
+  -- Capture what :mksession does not carry, before writing (mksession does
+  -- not change views, but the snapshot must describe the pre-write state).
+  local state = M._capture_state()
   -- Narrow 'sessionoptions' only around the write, and only when the user
   -- still runs the default: the global value is never left changed.
   local ssop = vim.go.sessionoptions
@@ -143,6 +394,7 @@ function M.write_session()
     vim.notify(('eride-restore: mksession failed: %s'):format(err), vim.log.levels.WARN)
     return nil
   end
+  append_fidelity(path, state)
   M.emit(M.encode({ vim.v.progpath, '-S', path }, vim.fn.getcwd(-1, -1)))
   return path
 end
