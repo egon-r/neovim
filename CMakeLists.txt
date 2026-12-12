@@ -156,7 +156,7 @@ set(NVIM_VERSION_PRERELEASE "") # for package maintainers
 # Downstream (egon-r) revision, appended to the displayed version only. Not a
 # semver prerelease, so vim.version() and plugin version checks are unaffected.
 # Reset to 1 when merging a new upstream version; see FORK.md.
-set(NVIM_VERSION_DOWNSTREAM "egon.1")
+set(NVIM_VERSION_DOWNSTREAM "egon.2")
 
 # API level
 set(NVIM_API_LEVEL 15)        # Bump this after any API/stdlib change.
