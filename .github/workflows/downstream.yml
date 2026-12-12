@@ -1,0 +1,144 @@
+name: egon-r downstream
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*-egon.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: egon-nvim-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    # Standard hosted runners are free for public repositories. Do not silently
+    # spend private-repository minutes if visibility changes in the future.
+    if: github.event.repository.private == false
+    runs-on: ubuntu-22.04
+    # Older image => older glibc (2.35), so the binaries run on recent distros too.
+    # No ccache: bundled deps + nvim + targeted functional tests on 4 cores.
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full checkout so the build embeds git describe build info.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # build-essential, cmake, curl, gettext, ninja-build (neovim's own CI deps).
+      - name: Install build dependencies
+        run: ./.github/scripts/install_deps.sh
+
+      - name: Read and check downstream version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          major="$(sed -n 's/^set(NVIM_VERSION_MAJOR \([0-9]*\))$/\1/p' CMakeLists.txt)"
+          minor="$(sed -n 's/^set(NVIM_VERSION_MINOR \([0-9]*\))$/\1/p' CMakeLists.txt)"
+          patch="$(sed -n 's/^set(NVIM_VERSION_PATCH \([0-9]*\))$/\1/p' CMakeLists.txt)"
+          prerelease="$(sed -n 's/^set(NVIM_VERSION_PRERELEASE "\(.*\)").*$/\1/p' CMakeLists.txt)"
+          downstream="$(sed -n 's/^set(NVIM_VERSION_DOWNSTREAM "\(.*\)").*$/\1/p' CMakeLists.txt)"
+          version="$major.$minor.$patch${prerelease:+-$prerelease}-${downstream:?NVIM_VERSION_DOWNSTREAM not set in CMakeLists.txt}"
+          if [[ "$IS_TAG" == true && "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Release tag $RELEASE_TAG does not match version v$version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Equivalent of scripts/build-egon.sh, with the install tree staged to a
+      # temp dir (never $HOME) so it can be packaged prefix-independent.
+      - name: Build (RelWithDebInfo)
+        env:
+          NVIM_INSTALL_DIR: ${{ runner.temp }}/nvim-install
+        run: |
+          make CMAKE_BUILD_TYPE=RelWithDebInfo CMAKE_INSTALL_PREFIX="$NVIM_INSTALL_DIR"
+          make CMAKE_INSTALL_PREFIX="$NVIM_INSTALL_DIR" install
+
+      - name: Run eride functional tests
+        run: TEST_FILE=test/functional/lua/eride_spec.lua make functionaltest-lua
+
+      - name: Package tarball and checksum
+        run: |
+          mkdir -p dist
+          tar -C "$RUNNER_TEMP/nvim-install" -czf dist/nvim-linux-x64.tar.gz bin lib share
+          (cd dist && sha256sum nvim-linux-x64.tar.gz > SHA256SUMS)
+
+      - name: Smoke-test packaged binary
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          mkdir "$RUNNER_TEMP/nvim-smoke"
+          tar -xzf dist/nvim-linux-x64.tar.gz -C "$RUNNER_TEMP/nvim-smoke"
+          # Relocatability: run from a path the tree was never extracted to,
+          # with an isolated HOME and XDG dirs.
+          mv "$RUNNER_TEMP/nvim-smoke" "$RUNNER_TEMP/nvim-smoke-moved"
+          home="$RUNNER_TEMP/nvim-home"
+          mkdir -p "$home/.config" "$home/.local/share" "$home/.local/state"
+          # nvim -l exits non-zero when the script raises (a failing `+lua assert`
+          # would not: errors during startup commands do not change the exit code).
+          printf 'if vim.fn.isdirectory(vim.env.VIMRUNTIME) ~= 1 then\n  error("VIMRUNTIME missing: " .. vim.env.VIMRUNTIME)\nend\n' > "$RUNNER_TEMP/rt_check.lua"
+          env -i HOME="$home" \
+            XDG_CONFIG_HOME="$home/.config" \
+            XDG_DATA_HOME="$home/.local/share" \
+            XDG_STATE_HOME="$home/.local/state" \
+            PATH="/usr/bin:/bin" \
+            "$RUNNER_TEMP/nvim-smoke-moved/bin/nvim" --version | grep -F -- "NVIM v$EXPECTED_VERSION"
+          env -i HOME="$home" \
+            XDG_CONFIG_HOME="$home/.config" \
+            XDG_DATA_HOME="$home/.local/share" \
+            XDG_STATE_HOME="$home/.local/state" \
+            PATH="/usr/bin:/bin" \
+            "$RUNNER_TEMP/nvim-smoke-moved/bin/nvim" --headless -u NONE \
+            -l "$RUNNER_TEMP/rt_check.lua"
+          echo "smoke tests passed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: nvim-linux-x64
+          path: |
+            dist/nvim-linux-x64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      contains(github.ref_name, '-egon.') &&
+      github.event.repository.private == false
+    needs: [build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: nvim-linux-x64
+          path: dist
+      - name: Publish tagged binary release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            dist/nvim-linux-x64.tar.gz dist/SHA256SUMS \
+            --verify-tag --latest \
+            --title "Neovim $RELEASE_VERSION (egon-r)" \
+            --notes "egon-r downstream of Neovim, Linux x64, RelWithDebInfo, built on ubuntu-22.04 (glibc 2.35 baseline). Adds eride restore support (see FORK.md).
+
+          \`nvim-linux-x64.tar.gz\` is a relocatable install tree at its top level: \`bin/nvim\`, \`share/nvim/runtime/**\`, \`lib/nvim/**\`. Extract it anywhere (e.g. \`~/.local/nvim-egon\`) and run \`bin/nvim\` — the runtime is found relative to the executable. SHA-256 checksums attached. Install with mise; see FORK.md for the tool line."
