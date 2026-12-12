@@ -13,6 +13,7 @@ Authoritative list: `git log v0.13.0..main` / `git diff <upstream-tag>..HEAD`.
 - **Downstream version suffix.** `NVIM_VERSION_DOWNSTREAM` in `CMakeLists.txt` is appended to the displayed version (`nvim --version` prints `NVIM v0.13.0-egon.2`). It is deliberately not `NVIM_VERSION_PRERELEASE`: that flag makes `vim.version()` report `-dev`, which would sort below `0.13.0` and break plugin version checks.
 - **Build script.** `scripts/build-egon.sh`, see below.
 - **Eride restore support.** See "Eride restore support" below.
+- **Release workflow.** `.github/workflows/downstream.yml`, see "Releases" below.
 
 ## Eride restore support
 
@@ -105,4 +106,37 @@ git checkout main && git merge --ff-only update/upstream-vX.Y.Z
 git push origin main update/upstream-vX.Y.Z
 ```
 
-Keep `origin` pointed at `egon-r/neovim` and `upstream` at `neovim/neovim`. The inherited GitHub Actions workflows belong to upstream's infrastructure and are disabled in this repository's settings; keep them disabled.
+Keep `origin` pointed at `egon-r/neovim` and `upstream` at `neovim/neovim`.
+
+## Releases
+
+Releases are cut by tagging; `.github/workflows/downstream.yml` ("egon-r downstream") does the rest. The inherited upstream workflows remain enabled but cannot fire here: their `push`/`pull_request` triggers watch `master`, which does not exist in this fork, and `release.yml`'s tag glob `v[0-9]+.[0-9]+.[0-9]+` never matches a push (upstream cuts releases by manual dispatch) — so a `v*-egon.*` tag triggers only the downstream workflow. Keep it that way: do not add a `master` branch and do not tag plain `vX.Y.Z` here.
+
+- **Triggers:** pushes to `main`, PRs to `main`, tag pushes matching `v*-egon.*`, manual dispatch. Skipped entirely on private repositories (`github.event.repository.private == false`) — hosted runners are free only for public repos.
+- **Build job** (ubuntu-22.04, so binaries keep a glibc 2.35 baseline; 90 min budget): full checkout so `git describe` build info is embedded, `.github/scripts/install_deps.sh`, RelWithDebInfo build installed to a temp prefix (never `$HOME`) so the package is prefix-independent, then the eride functional spec (`TEST_FILE=test/functional/lua/eride_spec.lua make functionaltest-lua`), packaging and smoke tests:
+  - tarball `dist/nvim-linux-x64.tar.gz` plus `SHA256SUMS`;
+  - checksum verify, extract, **move** the extracted tree, and run `bin/nvim --version` plus a VIMRUNTIME existence check under `env -i` with isolated `HOME`/XDG dirs and a bare `PATH` — relocatability from a path the tree never saw. The VIMRUNTIME check runs `nvim -l <script>`: an erroring script exits non-zero, unlike a `+lua` assert during startup, which does not change the exit code.
+  - On a tag, the tag must equal `v` + the version assembled from `NVIM_VERSION_{MAJOR,MINOR,PATCH,PRERELEASE,DOWNSTREAM}` in `CMakeLists.txt` (the job fails otherwise).
+- **Release job** (tags only, after build): publishes the GitHub release from the artifact. `contents: write` is granted on that job only; the `GITHUB_TOKEN` is short-lived and never persisted into the checkout.
+
+### Asset contract
+
+`nvim-linux-x64.tar.gz` — the asset name mirrors upstream's official Linux artifact so tooling expecting upstream naming keeps working:
+
+- A relocatable install tree at the tarball's top level: `bin/nvim`, `lib/nvim/**` (treesitter parsers), `share/nvim/runtime/**`, plus `share/man`, `share/icons`, `share/applications`.
+- Extract anywhere and run `bin/nvim`; the runtime is resolved relative to the executable, nothing is baked to an absolute prefix.
+- Linux x64, RelWithDebInfo, glibc >= 2.35 (ubuntu-22.04 build).
+- `SHA256SUMS` covers the tarball.
+
+### Release process
+
+1. Bump `NVIM_VERSION_DOWNSTREAM` in `CMakeLists.txt` (e.g. `egon.2`), commit on `main`.
+2. Local check: `scripts/build-egon.sh`, then `~/.local/nvim-egon/bin/nvim --version` must print `NVIM v<version>`.
+3. Push `main`, then tag and push: `git tag -a v0.13.0-egon.2 -m "Neovim 0.13.0-egon.2" && git push origin v0.13.0-egon.2`. The workflow builds, tests, verifies tag == version, and publishes the release; watch with `gh run watch --exit-status`.
+4. Install with mise (release-based):
+
+   ```sh
+   mise install github:egon-r/neovim@0.13.0-egon.2
+   ```
+
+   mise's `github:` backend resolves GitHub releases (version = tag minus the leading `v`) and fetches the `nvim-linux-x64.tar.gz` asset, installing `bin/nvim` with `share/nvim/runtime` beside it. If the fresh release is hidden behind mise's `minimum_release_age` supply-chain delay, either wait it out or set `MISE_MINIMUM_RELEASE_AGE=0` for the install.
