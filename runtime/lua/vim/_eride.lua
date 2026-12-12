@@ -417,7 +417,14 @@ local function schedule_write(delay)
     pending_timer:close()
     pending_timer = nil
   end
-  pending_timer = vim.defer_fn(M.write_session, delay or WRITE_DELAY_MS)
+  -- Clear the reference in the callback: vim.defer_fn's one-shot timer closes
+  -- itself around its callback, so a fired handle would error on close() and
+  -- abort whatever schedule_write/write_now was about to do (the write after
+  -- it would never be scheduled).
+  pending_timer = vim.defer_fn(function()
+    pending_timer = nil
+    M.write_session()
+  end, delay or WRITE_DELAY_MS)
 end
 
 --- Install the autocmds. Returns false when inactive ($ERIDE_RESTORE unset).

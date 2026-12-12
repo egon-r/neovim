@@ -327,6 +327,45 @@ describe('vim._eride', function()
     eq({ 30, 7 }, entered[2].mark_d)
   end)
 
+  it('keeps recording after a debounced write fired', function()
+    clear({ env = eride_env() })
+    exec_lua([[return require('vim._eride').setup()]])
+    local f1, f2 = big_file('one'), big_file('two')
+    command('edit ' .. f1)
+    -- The BufEnter write is debounced 2 s; wait for it to fire. vim.defer_fn's
+    -- one-shot timer closes itself around its callback, leaving a dead handle
+    -- behind unless the callback clears the reference.
+    eq(
+      true,
+      exec_lua([[
+        local path = vim.fs.joinpath(vim.fn.stdpath('state'), 'eride-restore', 'pane-p1.vim')
+        return vim.wait(6000, function()
+          return vim.uv.fs_stat(path) ~= nil
+        end)
+      ]])
+    )
+    -- A later editor event must still schedule and land a fresh write: with
+    -- the dead handle around, this BufEnter would error and the file would
+    -- stay at the first write's state forever.
+    command('edit ' .. f2)
+    eq(
+      true,
+      exec_lua([[
+        local path = vim.fs.joinpath(vim.fn.stdpath('state'), 'eride-restore', 'pane-p1.vim')
+        local name = ...
+        return vim.wait(6000, function()
+          local f = io.open(path, 'r')
+          if not f then
+            return false
+          end
+          local content = f:read('*a')
+          f:close()
+          return content:find(name, 1, true) ~= nil
+        end)
+      ]], f2)
+    )
+  end)
+
   it('regenerates the fidelity block instead of stacking it', function()
     clear({ env = eride_env() })
     exec_lua([[return require('vim._eride').setup()]])
