@@ -10,7 +10,7 @@ Independently maintained fork of [neovim/neovim](https://github.com/neovim/neovi
 
 Authoritative list: `git log v0.13.0..main` / `git diff <upstream-tag>..HEAD`.
 
-- **Downstream version suffix.** `NVIM_VERSION_DOWNSTREAM` in `CMakeLists.txt` is appended to the displayed version (`nvim --version` prints `NVIM v0.13.0-egon.2`). It is deliberately not `NVIM_VERSION_PRERELEASE`: that flag makes `vim.version()` report `-dev`, which would sort below `0.13.0` and break plugin version checks.
+- **Downstream version suffix.** `NVIM_VERSION_DOWNSTREAM` in `CMakeLists.txt` is appended to the displayed version (`nvim --version` prints `NVIM v0.13.0-egon.3`). It is deliberately not `NVIM_VERSION_PRERELEASE`: that flag makes `vim.version()` report `-dev`, which would sort below `0.13.0` and break plugin version checks.
 - **Build script.** `scripts/build-egon.sh`, see below.
 - **Eride restore support.** See "Eride restore support" below.
 - **Release workflow.** `.github/workflows/downstream.yml`, see "Releases" below.
@@ -66,6 +66,37 @@ survive only if the swap file still exists — the restored session re-opens the
 file and Nvim then offers `:recover` (`nvim -S` does not recover silently).
 A `SIGKILL`ed instance writes nothing extra; the last debounced snapshot
 stands.
+
+### Buffer fidelity block
+
+`:mksession` alone loses information the editor had at write time: hidden
+buffers keep only their cursor line (`badd +line`, no column), no buffer-local
+marks, and the alternate buffer is only approximated by the order of the
+per-window `balt` lines. So after every `:mksession` the module appends a
+small block to the session file (`lua <<` heredoc, guarded by `pcall` so any
+Nvim can source the file; outside this fork it is a no-op). The block embeds a
+JSON snapshot — captured before the write — of every listed file buffer:
+
+- the exact view (`winsaveview`: cursor line/column, topline, horizontal
+  scroll, curswant) of its window for buffers displayed at write time;
+- every buffer-local mark (`getmarklist`), with `'"` replaced by the live view
+  position for displayed buffers (the stored `'"` is stale there) and the
+  window's shared `''` context mark dropped;
+- the global alternate buffer (by absolute path, `bufnr('#'`).
+
+On load (`vim._eride._restore_state`) it first fixes the alternate buffer
+(switch to it and back, before anything else so it cannot consume the
+handlers below), then for each recorded buffer: displayed buffers get their
+exact view back (`winrestview`, clamped to the loaded file); hidden buffers
+stay unloaded — as plain `:mksession` leaves them, keeping restore cheap —
+and get a one-shot `BufWinEnter` handler that applies marks plus the recorded
+view, or the `'"` cursor (line and column) when no view exists. Entering such
+a buffer therefore lands on the exact last position, and normal `BufReadPost`
+processing (filetype detection, LSP attach) runs as usual. Global marks A–Z
+are left to shada, which persists them; folds of hidden buffers and jumplists
+are not recorded. Deleted files and special buffers (nvim-tree, quickfix,
+terminals — anything with a non-empty `buftype`) are skipped; sessions
+regenerated every 2 s replace the block instead of stacking it.
 
 Tests: `test/functional/lua/eride_spec.lua`, run with
 `TEST_FILE=test/functional/lua/eride_spec.lua make functionaltest-lua`.
@@ -130,13 +161,13 @@ Releases are cut by tagging; `.github/workflows/downstream.yml` ("egon-r downstr
 
 ### Release process
 
-1. Bump `NVIM_VERSION_DOWNSTREAM` in `CMakeLists.txt` (e.g. `egon.2`), commit on `main`.
+1. Bump `NVIM_VERSION_DOWNSTREAM` in `CMakeLists.txt` (e.g. `egon.3`), commit on `main`.
 2. Local check: `scripts/build-egon.sh`, then `~/.local/nvim-egon/bin/nvim --version` must print `NVIM v<version>`.
-3. Push `main`, then tag and push: `git tag -a v0.13.0-egon.2 -m "Neovim 0.13.0-egon.2" && git push origin v0.13.0-egon.2`. The workflow builds, tests, verifies tag == version, and publishes the release; watch with `gh run watch --exit-status`.
+3. Push `main`, then tag and push: `git tag -a v0.13.0-egon.3 -m "Neovim 0.13.0-egon.3" && git push origin v0.13.0-egon.3`. The workflow builds, tests, verifies tag == version, and publishes the release; watch with `gh run watch --exit-status`.
 4. Install with mise (release-based):
 
    ```sh
-   mise install github:egon-r/neovim@0.13.0-egon.2
+   mise install github:egon-r/neovim@0.13.0-egon.3
    ```
 
    mise's `github:` backend resolves GitHub releases (version = tag minus the leading `v`) and fetches the `nvim-linux-x64.tar.gz` asset, installing `bin/nvim` with `share/nvim/runtime` beside it. If the fresh release is hidden behind mise's `minimum_release_age` supply-chain delay, either wait it out or set `MISE_MINIMUM_RELEASE_AGE=0` for the install.
