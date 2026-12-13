@@ -25,14 +25,14 @@ describe('vim._eride', function()
     rmdir(state)
   end)
 
-  --- Environment for a Nvim running in an eride pane.
+  --- Environment for a Nvim running in an eride window.
   --- @param extra? table<string,string>
   --- @return table<string,string>
   local function eride_env(extra)
     return vim.tbl_extend('force', {
       XDG_STATE_HOME = state,
       ERIDE_RESTORE = '1',
-      ERIDE_PANE = 'p1',
+      ERIDE_WINDOW = 'p1',
     }, extra or {})
   end
 
@@ -60,7 +60,7 @@ describe('vim._eride', function()
     eq(false, exec_lua([[return require('vim._eride').setup()]]))
   end)
 
-  it('installs with ERIDE_RESTORE=1 and names the file after the pane', function()
+  it('installs with ERIDE_RESTORE=1 and names the file after the window', function()
     clear({ env = eride_env() })
     eq(true, exec_lua([[return require('vim._eride').setup()]]))
     -- Installing twice must not duplicate anything.
@@ -70,8 +70,8 @@ describe('vim._eride', function()
     eq(true, exec_lua([[return vim.uv.fs_stat(...) ~= nil]], path))
   end)
 
-  it('falls back to a cwd hash when ERIDE_PANE is unusable', function()
-    clear({ env = eride_env({ ERIDE_PANE = 'bad/../name' }) })
+  it('falls back to a cwd hash when ERIDE_WINDOW is unusable', function()
+    clear({ env = eride_env({ ERIDE_WINDOW = 'bad/../name' }) })
     exec_lua([[return require('vim._eride').setup()]])
     local path = exec_lua([[return require('vim._eride').write_session()]])
     matches('eride%-restore/cwd%-[%x]+%.vim$', path)

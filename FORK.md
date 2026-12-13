@@ -17,19 +17,19 @@ Authoritative list: `git log v0.13.0..main` / `git diff <upstream-tag>..HEAD`.
 
 ## Eride restore support
 
-eride (`~/Projects/eride`) restores terminal panes by letting apps declare how to
+eride (`~/Projects/eride`) restores terminal windows by letting apps declare how to
 relaunch them: the app prints `ESC ] 7771 ; restore ; <base64 JSON> ESC \` and
-eride stores the latest payload per pane in its state file, then types the
+eride stores the latest payload per window in its state file, then types the
 command (shell-quoted, after `cd <cwd>`) into a fresh shell on restore.
 `runtime/lua/vim/_eride.lua` implements the Nvim side, wired from
 `runtime/plugin/eride.lua` (skipped by `-u NONE`/`--noplugin`, like
 `runtime/plugin/autoread.lua`). It is completely inert unless Nvim is started
-with `ERIDE_RESTORE=1`; eride sets that, plus `ERIDE_PANE=<pane id>`, in every
-terminal pane.
+with `ERIDE_RESTORE=1`; eride sets that, plus `ERIDE_WINDOW=<window id>`, in every
+terminal window.
 
 What it does:
 
-- Writes `stdpath('state')/eride-restore/<ERIDE_PANE|cwd-hash>.vim` with
+- Writes `stdpath('state')/eride-restore/<ERIDE_WINDOW|cwd-hash>.vim` with
   `:mksession!` — debounced 2 s (matching eride's own state-save debounce)
   after BufEnter/BufWritePost/WinEnter/TabEnter/VimResized/VimEnter, and
   immediately on FocusLost and VimLeavePre.
@@ -43,7 +43,7 @@ What it does:
   (`stdout_tty` UI option).
 - On a clean quit (`VimLeave` with `v:dying == 0`) emits the empty payload
   (`ESC ] 7771 ; restore ; ESC \`) — "nothing to restore". Crashes and
-  signals (`v:dying > 0`, e.g. SIGHUP when eride closes the pane) emit nothing
+  signals (`v:dying > 0`, e.g. SIGHUP when eride closes the window) emit nothing
   extra, so eride keeps the last announce and can restore the editor.
 
 Options, and what is deliberately not touched:

@@ -1,7 +1,7 @@
 -- Eride (~/Projects/eride) restore support for the egon fork. Fork-only code:
 -- see the "Eride restore support" section of FORK.md in the repository root.
 --
--- When Nvim runs in an eride terminal pane ($ERIDE_RESTORE=1), snapshot the
+-- When Nvim runs in an eride terminal window ($ERIDE_RESTORE=1), snapshot the
 -- editor state with :mksession after editor events, and tell eride how to
 -- relaunch Nvim by writing an OSC 7771 sequence to the host terminal. Every
 -- entry point is gated on $ERIDE_RESTORE: without it this module is inert.
@@ -279,20 +279,20 @@ function M._restore_state(state)
   end
 end
 
---- Stable session file name for this pane: "$ERIDE_PANE" when it looks like
---- an identifier, else a hash of the working directory.
+--- Stable session file name for this window: "$ERIDE_WINDOW" when it looks
+--- like an identifier, else a hash of the working directory.
 --- @return string
-local function pane_tag()
-  local pane = vim.env.ERIDE_PANE
-  if pane and pane:match('^[A-Za-z0-9_.%-]+$') then
-    return 'pane-' .. pane
+local function window_tag()
+  local window = vim.env.ERIDE_WINDOW
+  if window and window:match('^[A-Za-z0-9_.%-]+$') then
+    return 'pane-' .. window
   end
   return 'cwd-' .. vim.fn.sha256(vim.fn.getcwd(-1, -1)):sub(1, 16)
 end
 
 --- @return string
 local function session_path()
-  return vim.fs.joinpath(vim.fn.stdpath('state'), 'eride-restore', pane_tag() .. '.vim')
+  return vim.fs.joinpath(vim.fn.stdpath('state'), 'eride-restore', window_tag() .. '.vim')
 end
 
 --- Base64 payload of the restore command: eride types `argv` into the fresh
@@ -474,7 +474,7 @@ function M.setup()
     group = augroup,
     callback = function()
       if vim.v.dying == 0 then
-        -- Clean quit: eride should keep nothing for this pane.
+        -- Clean quit: eride should keep nothing for this window.
         M.emit('')
       end
     end,
