@@ -113,12 +113,65 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-macos:
+    # Same tree layout as the Linux asset (bin/, lib/, share/ at the top level), arm64 only.
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: ./.github/scripts/install_deps.sh
+
+      - name: Build (RelWithDebInfo)
+        env:
+          NVIM_INSTALL_DIR: ${{ runner.temp }}/nvim-install
+        run: |
+          make CMAKE_BUILD_TYPE=RelWithDebInfo CMAKE_INSTALL_PREFIX="$NVIM_INSTALL_DIR" \
+            CMAKE_EXTRA_FLAGS="-DENABLE_LIBINTL=OFF -DCMAKE_FIND_FRAMEWORK=NEVER"
+          make CMAKE_INSTALL_PREFIX="$NVIM_INSTALL_DIR" install
+
+      - name: Package tarball and checksum
+        run: |
+          mkdir -p dist
+          tar -C "$RUNNER_TEMP/nvim-install" -czf dist/nvim-macos-arm64.tar.gz bin lib share
+          (cd dist && shasum -a 256 nvim-macos-arm64.tar.gz > SHA256SUMS-macos)
+
+      - name: Smoke-test packaged binary
+        run: |
+          mkdir "$RUNNER_TEMP/nvim-smoke"
+          tar -xzf dist/nvim-macos-arm64.tar.gz -C "$RUNNER_TEMP/nvim-smoke"
+          mv "$RUNNER_TEMP/nvim-smoke" "$RUNNER_TEMP/nvim-smoke-moved"
+          home="$RUNNER_TEMP/nvim-home"
+          mkdir -p "$home/.config" "$home/.local/share" "$home/.local/state"
+          printf 'if vim.fn.isdirectory(vim.env.VIMRUNTIME) ~= 1 then\n  error("VIMRUNTIME missing: " .. vim.env.VIMRUNTIME)\nend\n' > "$RUNNER_TEMP/rt_check.lua"
+          env -i HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" \
+            XDG_STATE_HOME="$home/.local/state" PATH="/usr/bin:/bin" \
+            "$RUNNER_TEMP/nvim-smoke-moved/bin/nvim" --headless -u NONE -l "$RUNNER_TEMP/rt_check.lua"
+          echo "smoke tests passed"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: nvim-macos-arm64
+          path: |
+            dist/nvim-macos-arm64.tar.gz
+            dist/SHA256SUMS-macos
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     if: >-
       startsWith(github.ref, 'refs/tags/v') &&
       contains(github.ref_name, '-egon.') &&
       github.event.repository.private == false
-    needs: [build]
+    needs: [build, build-macos]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     permissions:
@@ -128,6 +181,10 @@ jobs:
         with:
           name: nvim-linux-x64
           path: dist
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: nvim-macos-arm64
+          path: dist
       - name: Publish tagged binary release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,9 +193,9 @@ jobs:
           RELEASE_VERSION: ${{ needs.build.outputs.version }}
         run: |
           gh release create "$RELEASE_TAG" \
-            dist/nvim-linux-x64.tar.gz dist/SHA256SUMS \
+            dist/nvim-linux-x64.tar.gz dist/nvim-macos-arm64.tar.gz dist/SHA256SUMS dist/SHA256SUMS-macos \
             --verify-tag --latest \
             --title "Neovim $RELEASE_VERSION (egon-r)" \
-            --notes "egon-r downstream of Neovim, Linux x64, RelWithDebInfo, built on ubuntu-22.04 (glibc 2.35 baseline). Adds eride restore support (see FORK.md).
+            --notes "egon-r downstream of Neovim, Linux x64 (ubuntu-22.04, glibc 2.35 baseline) and macOS arm64 (macos-15, deployment target 11.0), RelWithDebInfo. Adds eride restore support (see FORK.md).
 
           \`nvim-linux-x64.tar.gz\` is a relocatable install tree at its top level: \`bin/nvim\`, \`share/nvim/runtime/**\`, \`lib/nvim/**\`. Extract it anywhere (e.g. \`~/.local/nvim-egon\`) and run \`bin/nvim\` — the runtime is found relative to the executable. SHA-256 checksums attached. Install with mise; see FORK.md for the tool line."
